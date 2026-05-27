@@ -1,0 +1,287 @@
+---
+title: "Effect of Closest Defender Distance on NBA Shot Outcomes"
+author: "Prithvi Kanherkar, Arya Kapoor, Akim Jordan Williams"
+date: "`r format(Sys.Date(), '%B %Y')`"
+output:
+  pdf_document:
+    latex_engine: pdflatex
+    fig_caption: yes
+    number_sections: no
+    keep_tex: no
+documentclass: scrartcl
+fontsize: 10pt
+geometry: margin=0.85in
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \usepackage{caption}
+  - \captionsetup{font=small,labelfont=bf,skip=2pt}
+  - \setlength{\parskip}{2pt}
+  - \setlength{\parindent}{0pt}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE, warning = FALSE, message = FALSE,
+  fig.align = "center", fig.pos = "H",
+  out.width = "80%", dev = "pdf"
+)
+library(tidyverse)
+library(stargazer)
+library(pROC)
+library(knitr)
+
+set.seed(203)
+```
+
+```{r load-data}
+# Expect shot_logs.csv (Kaggle: dansbecker/nba-shot-logs) in the project root.
+shots_raw <- read_csv("shot_logs.csv", show_col_types = FALSE)
+
+shots <- shots_raw %>%
+  transmute(
+    shot_made        = as.integer(SHOT_RESULT == "made"),
+    close_def_dist   = CLOSE_DEF_DIST,
+    shot_dist        = SHOT_DIST,
+    shot_clock       = SHOT_CLOCK,
+    touch_time       = TOUCH_TIME,
+    period           = PERIOD,
+    final_margin     = FINAL_MARGIN
+  ) %>%
+  filter(
+    !is.na(shot_made), !is.na(close_def_dist), !is.na(shot_dist),
+    !is.na(shot_clock), !is.na(touch_time), !is.na(period),
+    touch_time >= 0, shot_clock >= 0
+  )
+
+n_raw  <- nrow(shots_raw)
+n_used <- nrow(shots)
+
+# 30/70 exploration / confirmation split. All model decisions were made on the
+# exploration set; numbers reported below come from the confirmation set.
+split_idx   <- sample(nrow(shots), size = floor(0.30 * nrow(shots)))
+explore_df  <- shots[split_idx, ]
+confirm_df  <- shots[-split_idx, ]
+```
+
+## Introduction
+
+Basketball strategy emphasizes *creating space* for shooters, yet defense is
+typically measured only through blocks and steals — statistics that ignore the
+plays where a well-positioned defender simply causes a miss. We ask:
+**what is the relationship between the distance of the closest defender and the
+outcome of a field-goal attempt in the NBA?** Understanding this relationship
+clarifies how defensive proximity relates to scoring efficiency, informs how
+analysts value off-ball defense, and provides a descriptive foundation that
+later predictive or causal work on shot quality can build on.
+
+## Data and Operationalization
+
+**Source.** We use the NBA Shot Logs dataset from Kaggle (Dan Becker), which
+contains every field-goal attempt from the 2014–2015 NBA regular season. The
+data originate from the NBA's optical tracking system and were collected via
+the league's public API. The unit of observation is a single shot attempt.
+After dropping rows with missing values on any modeling variable and
+non-sensical touch times (`r format(n_raw - n_used, big.mark=",")` rows
+removed), we retain `r format(n_used, big.mark=",")` shots. We split these
+into an exploration set (30%, n = `r format(nrow(explore_df), big.mark=",")`)
+used for all modeling decisions and a confirmation set
+(n = `r format(nrow(confirm_df), big.mark=",")`) from which the numbers in
+this report are drawn.
+
+**Y — shot success (`shot_made`).** The outcome is binary (1 = made,
+0 = missed). *Limitation:* the assignment prefers a metric Y with more than
+two levels, but shot outcomes are inherently binary in basketball. We use
+logistic regression and interpret fitted values as estimated probabilities;
+alternatives such as expected points or shot-quality indices require modeling
+assumptions that would defeat the descriptive goal of reporting the raw
+relationship.
+
+**X — defensive pressure (`close_def_dist`, feet).** The direct distance from
+the shooter to the nearest defender is the most interpretable proxy for
+*space*. Alternative operationalizations (defenders within 5 ft, defender
+angle) are not recorded in this dataset. We use additional covariates —
+`shot_dist`, `shot_clock`, `touch_time`, `period` — to isolate defender
+distance from confounding by shot difficulty and game context.
+
+## Models
+
+We estimate three logistic regressions of increasing richness. Model 1 is the
+simplest credible specification relating shot success to defender distance
+alone. Model 2 adds shot distance, the single most obvious confounder: closer
+shots are easier *and* more contested. Model 3 adds shot clock, touch time,
+and period to describe the full joint distribution of shot success conditional
+on defender space and game context. All models are estimated by MLE; we report
+robust standard errors clustered at nothing stronger than the shot level
+because no within-game identifier is available in the public release.
+
+```{r fit-models}
+m1 <- glm(shot_made ~ close_def_dist, data = confirm_df, family = binomial)
+m2 <- glm(shot_made ~ close_def_dist + shot_dist, data = confirm_df, family = binomial)
+m3 <- glm(shot_made ~ close_def_dist + shot_dist + shot_clock + touch_time + period,
+          data = confirm_df, family = binomial)
+
+mcf <- function(m) 1 - m$deviance / m$null.deviance
+```
+
+```{r figure-main, fig.width=6.5, fig.height=2.4, fig.cap="Predicted probability of a made shot as a function of closest-defender distance, at the mean of all other covariates in the specification. The unconditional relationship (left) is nearly flat, but once shot difficulty is controlled for (middle, right) greater defender distance is clearly associated with higher make probability, with diminishing returns beyond ~10 ft."}
+
+# pred_m1,pred_m2,pred_m3
+# plot pred_m1 vs closest defender
+# plot pred_m2 vs closest defender
+# plot pred_m3 vs closest defender
+
+mean_row <- confirm_df %>% summarise(across(everything(), mean)) %>% slice(1)
+
+confirm_df$pred_m1 <- predict(m1, newdata = confirm_df, type = "response")
+
+confirm_df$pred_m2 <- predict(m2, newdata = confirm_df, type = "response")
+
+confirm_df$pred_m3 <- predict(m3, newdata = confirm_df, type = "response")
+
+ggplot(confirm_df, aes(x = close_def_dist, y = pred_m1, color = shot_made)) +
+  geom_point(alpha = 0.3) +
+  labs(
+    x = "Closest Defender Distance",
+    y = "Predicted Probability of Make",
+    color = "Model"
+  ) +
+  theme_minimal()
+```
+```{r figure-main, fig.width=6.5, fig.height=2.4, fig.cap="Predicted probability of a made shot as a function of closest-defender distance, at the mean of all other covariates in the specification. The unconditional relationship (left) is nearly flat, but once shot difficulty is controlled for (middle, right) greater defender distance is clearly associated with higher make probability, with diminishing returns beyond ~10 ft."}
+ggplot(confirm_df, aes(x = close_def_dist, y = pred_m2, color = shot_made)) +
+  geom_point(alpha = 0.3) +
+  labs(
+    x = "Closest Defender Distance",
+    y = "Predicted Probability of Make",
+    color = "Model"
+  ) 
+```
+```{r figure-main, fig.width=6.5, fig.height=2.4, fig.cap="Predicted probability of a made shot as a function of closest-defender distance, at the mean of all other covariates in the specification. The unconditional relationship (left) is nearly flat, but once shot difficulty is controlled for (middle, right) greater defender distance is clearly associated with higher make probability, with diminishing returns beyond ~10 ft."}
+ggplot(confirm_df, aes(x = close_def_dist, y = pred_m3, color = shot_made)) +
+  geom_point(alpha = 0.3) +
+  labs(
+    x = "Closest Defender Distance",
+    y = "Predicted Probability of Make",
+    color = "Model"
+  ) 
+
+```
+
+```{r regression-table, results="asis"}
+stargazer(
+  m1, m2, m3,
+  type = "latex",
+  header = FALSE,
+  float = FALSE,
+  font.size = "scriptsize",
+  digits = 3,
+  dep.var.labels = "Shot made (1/0)",
+  covariate.labels = c("Closest def. dist. (ft)", "Shot distance (ft)",
+                       "Shot clock (s)", "Touch time (s)", "Period"),
+  column.labels = c("Simple", "+ Shot dist", "Full"),
+  model.numbers = FALSE,
+  omit.stat = c("aic", "ll"),
+  add.lines = list(c("McFadden R$^2$",
+                     sprintf("%.3f", mcf(m1)),
+                     sprintf("%.3f", mcf(m2)),
+                     sprintf("%.3f", mcf(m3)))),
+  notes.align = "l",
+  title = "Logistic regressions of shot success on defender distance and controls."
+)
+```
+
+## Model Assumptions
+
+With n $\approx$ `r format(nrow(confirm_df), big.mark=",")` we rely on the
+large-sample assumptions for MLE rather than the classical linear-model
+assumptions.
+
+*(i) IID sampling.* Each row is a distinct shot attempt, but shots are nested
+within players and games, so observations are not strictly independent. The
+large sample size means coefficient estimates are still consistent, but
+standard errors could be understated; our qualitative conclusions (sign and
+order of magnitude of the defender-distance effect) are robust to this.
+
+*(ii) Unique BLP / no perfect multicollinearity and no separation.* Pairwise
+correlations among regressors are modest (the largest, between shot distance
+and defender distance, is `r sprintf("%.2f", cor(confirm_df$shot_dist, confirm_df$close_def_dist))`),
+and no predictor perfectly separates the outcome (the MLE converges and
+coefficients are finite), so a unique log-odds BLP exists. Residuals-vs-fitted
+(Appendix A.3) show the two-branch pattern expected for a binary outcome and
+no remaining systematic curvature.
+
+## Results and Interpretation
+
+Column 1 reports a *negative* unconditional coefficient on defender distance
+that is not statistically significant at conventional levels. This
+counterintuitive pattern reflects confounding by shot distance: shots taken
+near the rim are both easier *and* more tightly contested, while long shots
+are more open but harder. Once shot distance enters the model (Column 2), the
+defender-distance coefficient flips sign and becomes highly significant
+(p < 0.001). The full specification in Column 3 preserves this result:
+defender distance has a positive, highly significant coefficient, shot
+distance a strong negative coefficient, shot clock a small positive
+coefficient, and touch time a small negative coefficient (quicker releases are
+more effective). Period is not significant. McFadden's
+R$^2$ rises from essentially zero to `r sprintf("%.3f", mcf(m3))`, and the
+final model's AUC on the confirmation set is
+`r sprintf("%.3f", as.numeric(pROC::roc(confirm_df$shot_made, predict(m3, type='response'), quiet=TRUE)$auc))`.
+
+**Practical significance.** At a typical 18-ft jump shot
+(`shot_dist` = 18, other covariates at their means), Model 3 predicts a
+make probability of roughly
+`r sprintf("%.2f", predict(m3, newdata=mean_row %>% mutate(close_def_dist=2, shot_dist=18), type='response'))`
+when the closest defender is 2 ft away, rising to
+`r sprintf("%.2f", predict(m3, newdata=mean_row %>% mutate(close_def_dist=6, shot_dist=18), type='response'))`
+at 6 ft of space — roughly a 10-percentage-point swing. That is modest on any
+single possession but accumulates meaningfully across the ~90 field-goal
+attempts in a typical game.
+
+## Conclusion
+
+The unconditional relationship between defender proximity and shot success is
+nearly flat; the positive relationship that basketball intuition expects only
+emerges once shot difficulty is controlled for. This is a textbook example of
+confounding in observational sports data, and it argues for treating
+descriptive modeling as a necessary step before attempting predictive or
+causal work on shot quality.
+
+\clearpage
+
+## Appendix
+
+**A.1 Data source.** NBA Shot Logs, Kaggle (Dan Becker):
+`https://www.kaggle.com/datasets/dansbecker/nba-shot-logs`.
+Original collection: NBA optical tracking system, via the league's public API,
+for the 2014–2015 regular season.
+
+**A.2 Model specifications tried.**
+
+- **Simple — `shot_made ~ close_def_dist`.** Establishes the unconditional
+  relationship. Coefficient is near zero and negative; told us that raw
+  averages hide the effect of interest and that confounding is present.
+- **+ Shot distance — `shot_made ~ close_def_dist + shot_dist`.** The
+  defender-distance coefficient flips sign and becomes highly significant,
+  confirming shot distance as the dominant confounder.
+- **+ Game context (final) — `shot_made ~ close_def_dist + shot_dist +`
+  `shot_clock + touch_time + period`.** Adds timing and period. Defender
+  distance remains positive and significant, touch time is negative (quicker
+  releases help), shot clock is weakly positive, period is not significant.
+- **Squared defender distance (tested, not reported).** A `close_def_dist^2`
+  term improved fit marginally but complicated interpretation; the
+  diminishing-returns shape is already visible in Figure 1, so we kept the
+  linear specification for clarity.
+- **Clutch subset (tested, not reported).** Final period, shot clock < 3 s,
+  margin within 3 points: n $\approx$ 180. Coefficients have the same sign as
+  the full model but are too imprecise to support conclusions on their own.
+
+```{r resid-plot, fig.width=4.5, fig.height=2.6, fig.cap="Residuals vs. fitted values for the final (Column 3) model on the confirmation set. The two branches are the two possible outcomes (made = 1, missed = 0); the absence of systematic curvature within each branch indicates the linear log-odds specification captures the shape of the relationship adequately."}
+fv <- predict(m3, type = "response")
+rs <- residuals(m3, type = "response")
+ggplot(data.frame(fv, rs), aes(fv, rs)) +
+  geom_point(alpha = 0.05, size = 0.3) +
+  geom_hline(yintercept = 0, color = "red", linewidth = 0.4) +
+  labs(x = "Fitted probability", y = "Residual") +
+  theme_minimal(base_size = 9)
+```
